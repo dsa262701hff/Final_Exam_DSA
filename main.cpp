@@ -1,498 +1,2665 @@
+// ============================================================================
+// WAREHOUSE INVENTORY - COMBINED INDEX BENCHMARK
+// C++17
+//
+// Algorithms:
+// 1. Linear Search
+// 2. Binary Search
+// 3. Hash Table
+// 4. Direct Address Table (DAT)
+// 5. AVL Tree
+// 6. CHORD-Cache
+// 7. Paged Bitmap Index (PBI)
+// 8. AURA Index
+// 9. KILAT v2 (Key-Indexed Line-packed Adaptive Table)
+//
+// Dataset : 16,384 IDs
+// Queries : 100,000
+// Workload: Zipf distribution
+// Hit     : 75%
+// Miss    : 25%
+//
+// Linux RSS measurement uses /proc/self/statm and fork().
+// ============================================================================
+
 #include <algorithm>
-#include <cassert>
+#include <array>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
+#include <fstream>
 #include <iomanip>
 #include <iostream>
-#include <numeric>
+#include <limits>
+#include <memory>
 #include <random>
 #include <string>
+#include <unordered_map>
 #include <vector>
+#include <unistd.h>
+#include <sys/wait.h>
 
 using namespace std;
-using Clock = chrono::high_resolution_clock;
+using Clock = chrono::steady_clock;
 
-// ==========================================
-// 1. DIRECT ADDRESS TABLE (DAT)
-// ==========================================
-struct DAT {
-    vector<uint8_t> table;
-    DAT(size_t universe) : table(universe + 1, 0) {}
-    void insert(int key) { table[key] = 1; }
-    void remove(int key) { table[key] = 0; }
-    bool search(int key, uint64_t& work) const {
-        work++;
-        return key >= 0 && (size_t)key < table.size() && table[key] == 1;
-    }
+static volatile uint64_t g_sink = 0;
+
+// ============================================================================
+// CONFIGURATION
+// ============================================================================
+
+constexpr uint32_t N = 16384;
+constexpr uint32_t QUERY_COUNT = 100000;
+constexpr uint32_t STRIDE = 1024;
+
+constexpr double HIT_RATE = 0.75;
+constexpr double ZIPF_THETA = 1.10;
+
+constexpr size_t HOT_SIZE = 32;
+constexpr int PAGE_BITS = 8;
+constexpr int PAGE_SIZE = 256;
+
+// ============================================================================
+// COMMON RESULT
+// ============================================================================
+
+struct Result {
+    uint64_t work = 0;
+    uint64_t hits = 0;
 };
 
-// ==========================================
-// 2. HASH TABLE (OPEN ADDRESSING - LINEAR PROBING)
-// ==========================================
-struct HashTable {
-    vector<int> keys;
-    vector<uint8_t> state; // 0: empty, 1: occupied, 2: tombstone
-    size_t cap;
-    bool bad_hash;
+struct Workload {
+    vector<uint32_t> keys;
+    vector<uint32_t> sorted;
+    vector<uint32_t> queries;
 
-    HashTable(size_t capacity, bool adversarial = false)
-        : keys(capacity, -1), state(capacity, 0), cap(capacity), bad_hash(adversarial) {}
+    uint32_t maxKey = 0;
+    uint64_t expectedHits = 0;
+};
 
-    size_t hash_fn(int key) const {
-        if (bad_hash) return 0; // Constant hash untuk stress test collision
-        uint32_t x = static_cast<uint32_t>(key);
-        x = ((x >> 16) ^ x) * 0x45d9f3b;
-        x = ((x >> 16) ^ x) * 0x45d9f3b;
-        x = (x >> 16) ^ x;
-        return x % cap;
+// ============================================================================
+// ZIPF WORKLOAD GENERATOR
+// ============================================================================
+
+Workload makeWorkload() {
+
+    Workload w;
+
+    mt19937 rng(20261207);
+
+    w.keys.reserve(N);
+
+    for (uint32_t i = 1; i <= N; ++i) {
+        w.keys.push_back(i * STRIDE);
     }
 
-    void insert(int key) {
-        size_t idx = hash_fn(key);
-        size_t first_tomb = cap;
-        for (size_t i = 0; i < cap; ++i) {
-            size_t pos = (idx + i) % cap;
-            if (state[pos] == 0) {
-                size_t target = (first_tomb != cap) ? first_tomb : pos;
-                keys[target] = key;
-                state[target] = 1;
-                return;
+    w.sorted = w.keys;
+
+    shuffle(
+        w.keys.begin(),
+        w.keys.end(),
+        rng
+    );
+
+    w.maxKey = N * STRIDE;
+
+    // Build Zipf CDF
+
+    vector<double> cdf(N);
+
+    double total = 0.0;
+
+    for (uint32_t i = 1; i <= N; ++i) {
+        total += 1.0 / pow((double)i, ZIPF_THETA);
+    }
+
+    double sum = 0.0;
+
+    for (uint32_t i = 1; i <= N; ++i) {
+
+        sum +=
+            (1.0 / pow((double)i, ZIPF_THETA))
+            / total;
+
+        cdf[i - 1] = sum;
+    }
+
+    cdf.back() = 1.0;
+
+    uniform_real_distribution<double> random01(0.0, 1.0);
+
+    w.queries.reserve(QUERY_COUNT);
+
+    const uint32_t hitCount =
+        (uint32_t)(QUERY_COUNT * HIT_RATE);
+
+    w.expectedHits = hitCount;
+
+    // Hits follow Zipf distribution.
+
+    for (uint32_t i = 0; i < hitCount; ++i) {
+
+        double x = random01(rng);
+
+        uint32_t rank = static_cast<uint32_t>(
+            min<size_t>(
+                lower_bound(
+                    cdf.begin(),
+                    cdf.end(),
+                    x
+                ) - cdf.begin(),
+                N - 1
+            )
+        );
+
+        w.queries.push_back(
+            (rank + 1) * STRIDE
+        );
+    }
+
+    // Misses are guaranteed absent.
+
+    for (uint32_t i = hitCount; i < QUERY_COUNT; ++i) {
+
+        uint32_t rank = rng() % N;
+
+        w.queries.push_back(
+            (rank + 1) * STRIDE + 1
+        );
+    }
+
+    shuffle(
+        w.queries.begin(),
+        w.queries.end(),
+        rng
+    );
+
+    return w;
+}
+
+// ============================================================================
+// MEDIAN TIMER
+// ============================================================================
+
+template<class F>
+double medianTime(F fn, int rounds = 7) {
+
+    vector<double> samples;
+
+    for (int i = 0; i < rounds; ++i) {
+
+        auto start = Clock::now();
+
+        uint64_t result = fn();
+
+        auto finish = Clock::now();
+
+        g_sink += result;
+
+        double us =
+            chrono::duration<double, micro>(
+                finish - start
+            ).count();
+
+        samples.push_back(us);
+    }
+
+    sort(
+        samples.begin(),
+        samples.end()
+    );
+
+    return samples[samples.size() / 2];
+}
+
+// ============================================================================
+// 1. LINEAR SEARCH
+// ============================================================================
+
+Result runLinear(
+    const vector<uint32_t>& data,
+    const vector<uint32_t>& queries
+) {
+
+    Result r;
+
+    for (uint32_t q : queries) {
+
+        for (uint32_t x : data) {
+
+            ++r.work;
+
+            if (x == q) {
+                ++r.hits;
+                break;
             }
-            if (state[pos] == 2 && first_tomb == cap) first_tomb = pos;
-            if (state[pos] == 1 && keys[pos] == key) return;
         }
     }
 
-    void remove(int key) {
-        size_t idx = hash_fn(key);
-        for (size_t i = 0; i < cap; ++i) {
-            size_t pos = (idx + i) % cap;
-            if (state[pos] == 0) return;
-            if (state[pos] == 1 && keys[pos] == key) {
-                state[pos] = 2;
-                return;
+    return r;
+}
+
+// ============================================================================
+// 2. BINARY SEARCH
+// ============================================================================
+
+Result runBinary(
+    const vector<uint32_t>& data,
+    const vector<uint32_t>& queries
+) {
+
+    Result r;
+
+    for (uint32_t q : queries) {
+
+        size_t left = 0;
+        size_t right = data.size();
+
+        bool found = false;
+
+        while (left < right) {
+
+            size_t mid =
+                left + (right - left) / 2;
+
+            ++r.work;
+
+            if (data[mid] == q) {
+
+                found = true;
+                break;
+            }
+
+            if (data[mid] < q) {
+                left = mid + 1;
+            } else {
+                right = mid;
             }
         }
+
+        r.hits += found;
     }
 
-    bool search(int key, uint64_t& work) const {
-        size_t idx = hash_fn(key);
-        for (size_t i = 0; i < cap; ++i) {
-            work++;
-            size_t pos = (idx + i) % cap;
-            if (state[pos] == 0) return false;
-            if (state[pos] == 1 && keys[pos] == key) return true;
-        }
-        return false;
-    }
-
-    size_t memory_bytes() const { return cap * sizeof(int) + cap * sizeof(uint8_t); }
-};
-
-// ==========================================
-// 3. ORDINARY BST & AVL TREE
-// ==========================================
-struct Node {
-    int key;
-    int height;
-    Node *left, *right;
-    Node(int k) : key(k), height(1), left(nullptr), right(nullptr) {}
-};
-
-int get_h(Node* n) { return n ? n->height : 0; }
-int get_bal(Node* n) { return n ? get_h(n->left) - get_h(n->right) : 0; }
-
-Node* rotate_right(Node* y) {
-    Node* x = y->left;
-    Node* T2 = x->right;
-    x->right = y;
-    y->left = T2;
-    y->height = max(get_h(y->left), get_h(y->right)) + 1;
-    x->height = max(get_h(x->left), get_h(x->right)) + 1;
-    return x;
+    return r;
 }
 
-Node* rotate_left(Node* x) {
-    Node* y = x->right;
-    Node* T2 = y->left;
-    y->left = x;
-    x->right = T2;
-    x->height = max(get_h(x->left), get_h(x->right)) + 1;
-    y->height = max(get_h(y->left), get_h(y->right)) + 1;
-    return y;
-}
+// ============================================================================
+// 3. HASH TABLE
+// Open Addressing + Linear Probing + Tombstones
+// ============================================================================
 
-Node* insert_bst(Node* root, int key) {
-    if (!root) return new Node(key);
-    if (key < root->key) root->left = insert_bst(root->left, key);
-    else if (key > root->key) root->right = insert_bst(root->right, key);
-    root->height = max(get_h(root->left), get_h(root->right)) + 1;
-    return root;
-}
+class HashIndex {
 
-Node* insert_avl(Node* node, int key) {
-    if (!node) return new Node(key);
-    if (key < node->key) node->left = insert_avl(node->left, key);
-    else if (key > node->key) node->right = insert_avl(node->right, key);
-    else return node;
+    enum State : uint8_t {
+        EMPTY,
+        USED,
+        TOMB
+    };
 
-    node->height = 1 + max(get_h(node->left), get_h(node->right));
-    int bal = get_bal(node);
+    vector<uint32_t> keys;
+    vector<State> states;
 
-    if (bal > 1 && key < node->left->key) return rotate_right(node);
-    if (bal < -1 && key > node->right->key) return rotate_left(node);
-    if (bal > 1 && key > node->left->key) {
-        node->left = rotate_left(node->left);
-        return rotate_right(node);
-    }
-    if (bal < -1 && key < node->right->key) {
-        node->right = rotate_right(node->right);
-        return rotate_left(node);
-    }
-    return node;
-}
+    size_t mask;
+    size_t count = 0;
 
-Node* min_node(Node* n) {
-    while (n->left) n = n->left;
-    return n;
-}
+    static uint64_t hashKey(uint32_t x) {
 
-Node* delete_avl(Node* root, int key) {
-    if (!root) return root;
-    if (key < root->key) root->left = delete_avl(root->left, key);
-    else if (key > root->key) root->right = delete_avl(root->right, key);
-    else {
-        if (!root->left || !root->right) {
-            Node* temp = root->left ? root->left : root->right;
-            delete root;
-            return temp;
-        }
-        Node* temp = min_node(root->right);
-        root->key = temp->key;
-        root->right = delete_avl(root->right, temp->key);
-    }
-    root->height = 1 + max(get_h(root->left), get_h(root->right));
-    int bal = get_bal(root);
+        uint32_t z = x;
 
-    if (bal > 1 && get_bal(root->left) >= 0) return rotate_right(root);
-    if (bal > 1 && get_bal(root->left) < 0) {
-        root->left = rotate_left(root->left);
-        return rotate_right(root);
-    }
-    if (bal < -1 && get_bal(root->right) <= 0) return rotate_left(root);
-    if (bal < -1 && get_bal(root->right) > 0) {
-        root->right = rotate_right(root->right);
-        return rotate_left(root);
-    }
-    return root;
-}
+        z ^= z >> 16;
+        z *= 0x7feb352dU;
 
-bool search_tree(Node* root, int key, uint64_t& work) {
-    Node* cur = root;
-    while (cur) {
-        work++;
-        if (key == cur->key) return true;
-        cur = (key < cur->key) ? cur->left : cur->right;
-    }
-    return false;
-}
+        z ^= z >> 15;
+        z *= 0x846ca68bU;
 
-void free_tree(Node* root) {
-    if (!root) return;
-    free_tree(root->left);
-    free_tree(root->right);
-    delete root;
-}
+        z ^= z >> 16;
 
-// ==========================================
-// 4. TRIE UNTUK ALPHANUMERIC SKU
-// ==========================================
-struct TrieNode {
-    TrieNode* children[36]; // A-Z (0..25), 0-9 (26..35)
-    bool is_end;
-    TrieNode() : is_end(false) { fill(begin(children), end(children), nullptr); }
-};
-
-class Trie {
-    TrieNode* root;
-    size_t node_count;
-
-    int char_idx(char c) const {
-        if (c >= 'A' && c <= 'Z') return c - 'A';
-        if (c >= '0' && c <= '9') return 26 + (c - '0');
-        return -1;
-    }
-
-    void collect(TrieNode* n, size_t& count) const {
-        if (!n) return;
-        if (n->is_end) count++;
-        for (int i = 0; i < 36; ++i)
-            if (n->children[i]) collect(n->children[i], count);
+        return z;
     }
 
 public:
-    Trie() : root(new TrieNode()), node_count(1) {}
 
-    void insert(const string& sku) {
-        TrieNode* cur = root;
-        for (char c : sku) {
-            int idx = char_idx(c);
-            if (idx < 0) continue;
-            if (!cur->children[idx]) {
-                cur->children[idx] = new TrieNode();
-                node_count++;
+    explicit HashIndex(
+        const vector<uint32_t>& data
+    ) {
+
+        size_t capacity = 1;
+
+        while (capacity < data.size() * 2) {
+            capacity <<= 1;
+        }
+
+        keys.resize(capacity);
+        states.assign(capacity, EMPTY);
+
+        mask = capacity - 1;
+
+        for (uint32_t x : data) {
+            insert(x);
+        }
+    }
+
+    bool insert(uint32_t x) {
+
+        size_t pos = hashKey(x) & mask;
+        size_t firstTomb = keys.size();
+
+        for (size_t i = 0; i < keys.size(); ++i) {
+
+            size_t p = (pos + i) & mask;
+
+            if (states[p] == USED && keys[p] == x) {
+                return false;
             }
-            cur = cur->children[idx];
+
+            if (states[p] == TOMB && firstTomb == keys.size()) {
+                firstTomb = p;
+            }
+
+            if (states[p] == EMPTY) {
+
+                if (firstTomb != keys.size()) {
+                    p = firstTomb;
+                }
+
+                keys[p] = x;
+                states[p] = USED;
+
+                ++count;
+
+                return true;
+            }
         }
-        cur->is_end = true;
+
+        if (firstTomb != keys.size()) {
+
+            keys[firstTomb] = x;
+            states[firstTomb] = USED;
+
+            ++count;
+
+            return true;
+        }
+
+        return false;
     }
 
-    size_t count_prefix(const string& prefix) const {
-        TrieNode* cur = root;
-        for (char c : prefix) {
-            int idx = char_idx(c);
-            if (idx < 0 || !cur->children[idx]) return 0;
-            cur = cur->children[idx];
+    bool remove(uint32_t x) {
+
+        size_t pos = hashKey(x) & mask;
+
+        for (size_t i = 0; i < keys.size(); ++i) {
+
+            size_t p = (pos + i) & mask;
+
+            if (states[p] == EMPTY) {
+                return false;
+            }
+
+            if (states[p] == USED && keys[p] == x) {
+
+                states[p] = TOMB;
+
+                --count;
+
+                return true;
+            }
         }
-        size_t matches = 0;
-        collect(cur, matches);
-        return matches;
+
+        return false;
     }
 
-    size_t memory_bytes() const { return node_count * sizeof(TrieNode); }
+    bool contains(
+        uint32_t x,
+        uint64_t& work
+    ) const {
+
+        size_t pos = hashKey(x) & mask;
+
+        for (size_t i = 0; i < keys.size(); ++i) {
+
+            ++work;
+
+            size_t p = (pos + i) & mask;
+
+            if (states[p] == EMPTY) {
+                return false;
+            }
+
+            if (states[p] == USED && keys[p] == x) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    size_t bytes() const {
+
+        return
+            keys.capacity() * sizeof(uint32_t) +
+            states.capacity() * sizeof(State);
+    }
 };
 
-// ==========================================
-// HELPER BENCHMARK & DATA GENERATOR
-// ==========================================
-vector<int> generate_even_keys(size_t n, uint32_t seed) {
-    vector<int> keys(n);
-    for (size_t i = 0; i < n; ++i) keys[i] = static_cast<int>((i + 1) * 2);
-    mt19937 rng(seed);
-    shuffle(keys.begin(), keys.end(), rng);
-    return keys;
-}
+// ============================================================================
+// 4. DIRECT ADDRESS TABLE
+// ============================================================================
 
-vector<int> generate_queries(const vector<int>& existing, size_t q_count, double hit_rate, uint32_t seed) {
-    mt19937 rng(seed);
-    uniform_int_distribution<size_t> dist(0, existing.size() - 1);
-    vector<int> queries(q_count);
-    size_t hits = static_cast<size_t>(q_count * hit_rate);
-    for (size_t i = 0; i < q_count; ++i) {
-        int base = existing[dist(rng)];
-        queries[i] = (i < hits) ? base : (base + 1); // Genap = Hit, Ganjil = Miss
-    }
-    shuffle(queries.begin(), queries.end(), rng);
-    return queries;
-}
+class DirectAddress {
 
-template <typename Func>
-double measure_median_us(Func fn, int batches = 7) {
-    vector<double> times;
-    for (int b = 0; b < batches; ++b) {
-        auto t0 = Clock::now();
-        fn();
-        auto t1 = Clock::now();
-        times.push_back(chrono::duration<double, micro>(t1 - t0).count());
-    }
-    sort(times.begin(), times.end());
-    return times[batches / 2];
-}
+    vector<uint8_t> table;
 
-// ==========================================
-// SKENARIO DEMO
-// ==========================================
-void demo_exact_match() {
-    const size_t N = 16384;
-    const size_t Q = 2048;
-    auto keys = generate_even_keys(N, 20261207);
-    auto queries = generate_queries(keys, Q, 0.75, 901);
+public:
 
-    vector<int> sorted_arr = keys;
-    sort(sorted_arr.begin(), sorted_arr.end());
+    explicit DirectAddress(uint32_t maxKey) {
 
-    DAT dat(N * 2 + 10);
-    HashTable ht(32768, false);
-    Node* avl = nullptr;
-    for (int k : keys) {
-        dat.insert(k);
-        ht.insert(k);
-        avl = insert_avl(avl, k);
+        table.assign(
+            (size_t)maxKey + 2,
+            0
+        );
     }
 
-    uint64_t w_lin = 0, w_bin = 0, w_avl = 0, w_hash = 0, w_dat = 0;
-    size_t hits_check = 0;
+    void insert(uint32_t x) {
 
-    for (int q : queries) {
-        // Linear
-        for (int k : keys) { w_lin++; if (k == q) break; }
-        // Binary
-        int l = 0, r = (int)N - 1;
-        while (l <= r) {
-            w_bin++;
-            int m = l + (r - l) / 2;
-            if (sorted_arr[m] == q) break;
-            if (sorted_arr[m] < q) l = m + 1;
-            else r = m - 1;
+        if (x < table.size()) {
+            table[x] = 1;
         }
-        // AVL, Hash, DAT
-        search_tree(avl, q, w_avl);
-        bool h1 = ht.search(q, w_hash);
-        bool h2 = dat.search(q, w_dat);
-        assert(h1 == h2 && h1 == (q % 2 == 0));
-        if (h2) hits_check++;
     }
 
-    double t_bin = measure_median_us([&]() {
-        uint64_t dummy = 0;
-        for (int q : queries) {
-            int l = 0, r = (int)N - 1;
-            while (l <= r) {
-                int m = l + (r - l) / 2;
-                if (sorted_arr[m] == q) { dummy++; break; }
-                if (sorted_arr[m] < q) l = m + 1; else r = m - 1;
+    void remove(uint32_t x) {
+
+        if (x < table.size()) {
+            table[x] = 0;
+        }
+    }
+
+    bool contains(
+        uint32_t x,
+        uint64_t& work
+    ) const {
+
+        ++work;
+
+        if (x >= table.size()) {
+            return false;
+        }
+
+        return table[x] != 0;
+    }
+
+    size_t bytes() const {
+        return table.capacity() * sizeof(uint8_t);
+    }
+};
+
+// ============================================================================
+// 5. AVL TREE
+// ============================================================================
+
+class AVLTree {
+
+    struct Node {
+
+        uint32_t key;
+
+        int height;
+
+        Node* left;
+        Node* right;
+
+        explicit Node(uint32_t x)
+            : key(x),
+              height(1),
+              left(nullptr),
+              right(nullptr) {}
+    };
+
+    Node* root = nullptr;
+
+    size_t nodeCount = 0;
+
+    int height(Node* n) const {
+        return n ? n->height : 0;
+    }
+
+    int balance(Node* n) const {
+        return n ? height(n->left) - height(n->right) : 0;
+    }
+
+    void update(Node* n) {
+
+        n->height =
+            1 + max(
+                height(n->left),
+                height(n->right)
+            );
+    }
+
+    Node* rotateRight(Node* y) {
+
+        Node* x = y->left;
+        Node* t = x->right;
+
+        x->right = y;
+        y->left = t;
+
+        update(y);
+        update(x);
+
+        return x;
+    }
+
+    Node* rotateLeft(Node* x) {
+
+        Node* y = x->right;
+        Node* t = y->left;
+
+        y->left = x;
+        x->right = t;
+
+        update(x);
+        update(y);
+
+        return y;
+    }
+
+    Node* rebalance(Node* n) {
+
+        update(n);
+
+        int b = balance(n);
+
+        if (b > 1) {
+
+            if (balance(n->left) < 0) {
+                n->left = rotateLeft(n->left);
+            }
+
+            return rotateRight(n);
+        }
+
+        if (b < -1) {
+
+            if (balance(n->right) > 0) {
+                n->right = rotateRight(n->right);
+            }
+
+            return rotateLeft(n);
+        }
+
+        return n;
+    }
+
+    Node* insertRec(Node* n, uint32_t x) {
+
+        if (!n) {
+
+            ++nodeCount;
+
+            return new Node(x);
+        }
+
+        if (x < n->key) {
+            n->left = insertRec(n->left, x);
+        }
+        else if (x > n->key) {
+            n->right = insertRec(n->right, x);
+        }
+        else {
+            return n;
+        }
+
+        return rebalance(n);
+    }
+
+    Node* minNode(Node* n) const {
+
+        while (n->left) {
+            n = n->left;
+        }
+
+        return n;
+    }
+
+    Node* removeRec(Node* n, uint32_t x) {
+
+        if (!n) return nullptr;
+
+        if (x < n->key) {
+            n->left = removeRec(n->left, x);
+        }
+        else if (x > n->key) {
+            n->right = removeRec(n->right, x);
+        }
+        else {
+
+            if (!n->left || !n->right) {
+
+                Node* child =
+                    n->left ? n->left : n->right;
+
+                delete n;
+
+                --nodeCount;
+
+                return child;
+            }
+
+            Node* successor = minNode(n->right);
+
+            n->key = successor->key;
+
+            n->right =
+                removeRec(n->right, successor->key);
+        }
+
+        return rebalance(n);
+    }
+
+    void destroy(Node* n) {
+
+        if (!n) return;
+
+        destroy(n->left);
+        destroy(n->right);
+
+        delete n;
+    }
+
+public:
+
+    AVLTree() = default;
+    AVLTree(const AVLTree&) = delete;
+    AVLTree& operator=(const AVLTree&) = delete;
+
+    ~AVLTree() {
+        destroy(root);
+    }
+
+    void insert(uint32_t x) {
+        root = insertRec(root, x);
+    }
+
+    void remove(uint32_t x) {
+        root = removeRec(root, x);
+    }
+
+    bool contains(
+        uint32_t x,
+        uint64_t& work
+    ) const {
+
+        Node* cur = root;
+
+        while (cur) {
+
+            ++work;
+
+            if (cur->key == x) {
+                return true;
+            }
+
+            cur =
+                x < cur->key
+                ? cur->left
+                : cur->right;
+        }
+
+        return false;
+    }
+
+    int64_t lowerBound(
+        uint32_t x,
+        uint64_t& work
+    ) const {
+
+        Node* cur = root;
+
+        int64_t answer = -1;
+
+        while (cur) {
+
+            ++work;
+
+            if (cur->key >= x) {
+
+                answer = cur->key;
+
+                cur = cur->left;
+            }
+            else {
+                cur = cur->right;
             }
         }
-    });
 
-    double t_hash = measure_median_us([&]() {
-        uint64_t dummy = 0;
-        for (int q : queries) ht.search(q, dummy);
-    });
-
-    double t_dat = measure_median_us([&]() {
-        uint64_t dummy = 0;
-        for (int q : queries) dat.search(q, dummy);
-    });
-
-    cout << "\n=== DEMO 1: EXACT-MATCH SEARCH (N=16,384 | Q=2,048 | Verified Hits=" << hits_check << ") ===\n";
-    cout << left << setw(16) << "Structure" << setw(16) << "Primary Work" << "Median Time (us)\n";
-    cout << string(48, '-') << "\n";
-    cout << setw(16) << "Linear Search" << setw(16) << w_lin << "N/A (Baseline)\n";
-    cout << setw(16) << "Binary Search" << setw(16) << w_bin << fixed << setprecision(2) << t_bin << "\n";
-    cout << setw(16) << "AVL Tree"      << setw(16) << w_avl << "-\n";
-    cout << setw(16) << "Hash Table"    << setw(16) << w_hash << t_hash << "\n";
-    cout << setw(16) << "DAT"           << setw(16) << w_dat << t_dat << "\n";
-
-    free_tree(avl);
-}
-
-void demo_dynamic_and_bst_stress() {
-    const size_t N = 4096;
-    Node* bst = nullptr;
-    Node* avl = nullptr;
-
-    for (size_t i = 1; i <= N; ++i) {
-        int k = static_cast<int>(i * 2);
-        bst = insert_bst(bst, k);
-        avl = insert_avl(avl, k);
+        return answer;
     }
 
-    uint64_t w_bst = 0, w_avl = 0;
-    for (size_t i = 1; i <= N; ++i) {
-        int q = static_cast<int>(i * 2);
-        search_tree(bst, q, w_bst);
-        search_tree(avl, q, w_avl);
+    size_t bytes() const {
+
+        return nodeCount * sizeof(Node);
+    }
+};
+
+// ============================================================================
+// 6. CHORD-CACHE INDEX
+//
+// Tier 1: FIFO Hot Ring (32 entries)
+// Tier 2: Sparse 256-bit Zone Pages
+// Tier 3: AVL ordered index
+//
+// SKU Trie is a separate alphanumeric workload and is not included in
+// numeric exact-lookup timing.
+// ============================================================================
+
+class CHORDIndex {
+
+    struct BitPage {
+        array<uint64_t, 4> bits{};
+    };
+
+    unordered_map<uint32_t, BitPage> pages;
+
+    vector<int64_t> hotRing;
+
+    size_t cursor = 0;
+
+    AVLTree ordered;
+
+public:
+
+    CHORDIndex()
+        : hotRing(HOT_SIZE, -1) {}
+
+    void insert(uint32_t x) {
+
+        uint32_t page = x >> PAGE_BITS;
+
+        uint32_t offset = x & 255;
+
+        pages[page].bits[offset >> 6] |=
+            1ULL << (offset & 63);
+
+        ordered.insert(x);
     }
 
-    cout << "\n=== DEMO 2A: SORTED INSERTION STRESS TEST (4,096 Keys) ===\n";
-    cout << "Ordinary BST -> Levels: " << get_h(bst) << " | Total Node Visits: " << w_bst << "\n";
-    cout << "AVL Tree     -> Levels: " << get_h(avl) << " | Total Node Visits: " << w_avl << "\n";
+    void remove(uint32_t x) {
 
-    // Dynamic 1,024 replacement pairs
-    auto keys = generate_even_keys(16384, 20261207);
-    Node* dyn_avl = nullptr;
-    HashTable dyn_ht(32768);
-    for (int k : keys) { dyn_avl = insert_avl(dyn_avl, k); dyn_ht.insert(k); }
+        uint32_t page = x >> PAGE_BITS;
 
-    double t_arr = measure_median_us([&]() {
-        vector<int> arr = keys;
-        sort(arr.begin(), arr.end());
-        for (int i = 0; i < 1024; ++i) {
-            int old_k = keys[i], new_k = 100000 + i * 2;
-            auto it = lower_bound(arr.begin(), arr.end(), old_k);
-            if (it != arr.end()) arr.erase(it);
-            arr.insert(lower_bound(arr.begin(), arr.end(), new_k), new_k);
+        uint32_t offset = x & 255;
+
+        auto it = pages.find(page);
+
+        if (it != pages.end()) {
+
+            it->second.bits[offset >> 6] &=
+                ~(1ULL << (offset & 63));
         }
-    }, 3);
 
-    double t_avl_dyn = measure_median_us([&]() {
-        for (int i = 0; i < 1024; ++i) {
-            int old_k = keys[i], new_k = 100000 + i * 2;
-            dyn_avl = delete_avl(dyn_avl, old_k);
-            dyn_avl = insert_avl(dyn_avl, new_k);
-            // Kembalikan state untuk batch berikutnya
-            dyn_avl = delete_avl(dyn_avl, new_k);
-            dyn_avl = insert_avl(dyn_avl, old_k);
+        for (auto& h : hotRing) {
+
+            if (h == x) {
+                h = -1;
+            }
         }
-    }, 5) / 2.0;
 
-    cout << "\n=== DEMO 2B: DYNAMIC REPLACEMENT (1,024 Delete/Insert Pairs) ===\n";
-    cout << "Sorted Array Median : " << fixed << setprecision(2) << t_arr << " us\n";
-    cout << "AVL Tree Median     : " << fixed << setprecision(2) << t_avl_dyn << " us\n";
+        ordered.remove(x);
+    }
 
-    free_tree(bst);
-    free_tree(avl);
-    free_tree(dyn_avl);
+    void replace(uint32_t oldKey, uint32_t newKey) {
+
+        remove(oldKey);
+        insert(newKey);
+    }
+
+    bool contains(
+        uint32_t x,
+        uint64_t& work
+    ) {
+
+        // FIFO hot ring
+
+        for (int64_t h : hotRing) {
+
+            ++work;
+
+            if (h == x) {
+                return true;
+            }
+        }
+
+        // Bitmap page
+
+        ++work;
+
+        auto it = pages.find(x >> PAGE_BITS);
+
+        if (it == pages.end()) {
+            return false;
+        }
+
+        uint32_t offset = x & 255;
+
+        ++work;
+
+        bool found =
+            (it->second.bits[offset >> 6] >>
+             (offset & 63)) & 1ULL;
+
+        if (found) {
+
+            hotRing[cursor] = x;
+
+            cursor = (cursor + 1) % HOT_SIZE;
+        }
+
+        return found;
+    }
+
+    int64_t lowerBound(
+        uint32_t x,
+        uint64_t& work
+    ) const {
+        return ordered.lowerBound(x, work);
+    }
+
+    size_t bytes() const {
+
+        return
+            pages.size() *
+            (sizeof(uint32_t) + sizeof(BitPage))
+            +
+            pages.bucket_count() * sizeof(void*)
+            +
+            hotRing.capacity() * sizeof(int64_t)
+            +
+            ordered.bytes();
+    }
+};
+
+// ============================================================================
+// 7. PAGED BITMAP INDEX (PBI)
+//
+// Level 1: Directory
+// Level 2: 256-bit pages
+// Level 3: Summary bitmap
+// ============================================================================
+
+class PBIIndex {
+
+    struct Page {
+        array<uint64_t, 4> bits{};
+    };
+
+    vector<int32_t> directory;
+
+    vector<unique_ptr<Page>> pages;
+
+    vector<uint64_t> summary;
+
+    vector<int32_t> freePages;
+
+    size_t activePages = 0;
+
+    bool getBit(
+        uint32_t key,
+        uint64_t& work
+    ) const {
+
+        uint32_t page = key >> 8;
+
+        if (page >= directory.size()) {
+            ++work;
+            return false;
+        }
+
+        ++work;
+
+        int32_t id = directory[page];
+
+        if (id < 0) {
+            return false;
+        }
+
+        ++work;
+
+        uint32_t offset = key & 255;
+
+        return
+            (pages[id]->bits[offset >> 6] >>
+             (offset & 63)) & 1ULL;
+    }
+
+    void updateSummary(uint32_t page) {
+
+        uint32_t word = page >> 6;
+
+        uint32_t bit = page & 63;
+
+        bool active = directory[page] >= 0;
+
+        if (active) {
+            summary[word] |= 1ULL << bit;
+        }
+        else {
+            summary[word] &= ~(1ULL << bit);
+        }
+    }
+
+public:
+
+    explicit PBIIndex(uint32_t maxKey) {
+
+        size_t directorySize =
+            (maxKey >> 8) + 1;
+
+        directory.assign(directorySize, -1);
+
+        summary.assign(
+            (directorySize + 63) / 64,
+            0
+        );
+    }
+
+    bool insert(uint32_t key) {
+
+        uint32_t page = key >> 8;
+
+        uint32_t offset = key & 255;
+
+        if (page >= directory.size()) {
+            return false;
+        }
+
+        if (directory[page] < 0) {
+
+            int32_t id;
+
+            if (!freePages.empty()) {
+
+                id = freePages.back();
+
+                freePages.pop_back();
+
+                pages[id] = make_unique<Page>();
+            }
+            else {
+
+                id = (int32_t)pages.size();
+
+                pages.push_back(make_unique<Page>());
+            }
+
+            directory[page] = id;
+
+            ++activePages;
+
+            updateSummary(page);
+        }
+
+        Page& p = *pages[directory[page]];
+
+        uint64_t mask = 1ULL << (offset & 63);
+
+        uint64_t& word = p.bits[offset >> 6];
+
+        if (word & mask) {
+            return false;
+        }
+
+        word |= mask;
+
+        return true;
+    }
+
+    bool remove(uint32_t key) {
+
+        uint32_t page = key >> 8;
+
+        uint32_t offset = key & 255;
+
+        if (page >= directory.size()) {
+            return false;
+        }
+
+        int32_t id = directory[page];
+
+        if (id < 0) {
+            return false;
+        }
+
+        Page& p = *pages[id];
+
+        uint64_t mask = 1ULL << (offset & 63);
+
+        uint64_t& word = p.bits[offset >> 6];
+
+        if (!(word & mask)) {
+            return false;
+        }
+
+        word &= ~mask;
+
+        bool empty = true;
+
+        for (uint64_t x : p.bits) {
+            if (x) {
+                empty = false;
+                break;
+            }
+        }
+
+        if (empty) {
+
+            directory[page] = -1;
+
+            pages[id].reset();
+
+            freePages.push_back(id);
+
+            --activePages;
+
+            updateSummary(page);
+        }
+
+        return true;
+    }
+
+    bool contains(
+        uint32_t key,
+        uint64_t& work
+    ) const {
+        return getBit(key, work);
+    }
+
+    int64_t lowerBound(
+        uint32_t key,
+        uint64_t& work
+    ) const {
+
+        uint32_t page = key >> 8;
+
+        uint32_t offset = key & 255;
+
+        if (page >= directory.size()) {
+            return -1;
+        }
+
+        // Search current page first.
+
+        if (directory[page] >= 0) {
+
+            ++work;
+
+            const Page& p = *pages[directory[page]];
+
+            uint32_t wordIndex = offset >> 6;
+
+            uint32_t bitOffset = offset & 63;
+
+            uint64_t word =
+                p.bits[wordIndex] &
+                (~0ULL << bitOffset);
+
+            ++work;
+
+            if (word) {
+
+                uint32_t bit =
+                    __builtin_ctzll(word);
+
+                return
+                    (int64_t)page * 256 +
+                    wordIndex * 64 +
+                    bit;
+            }
+
+            for (uint32_t i = wordIndex + 1; i < 4; ++i) {
+
+                ++work;
+
+                if (p.bits[i]) {
+
+                    return
+                        (int64_t)page * 256 +
+                        i * 64 +
+                        __builtin_ctzll(p.bits[i]);
+                }
+            }
+        }
+
+        // Search summary for next active page.
+
+        uint32_t startWord = page >> 6;
+
+        for (uint32_t i = startWord; i < summary.size(); ++i) {
+
+            ++work;
+
+            uint64_t word = summary[i];
+
+            if (i == startWord) {
+
+                uint32_t bit = (page & 63) + 1;
+
+                if (bit < 64) {
+                    word &= (~0ULL << bit);
+                }
+                else {
+                    word = 0;
+                }
+            }
+
+            if (!word) {
+                continue;
+            }
+
+            uint32_t nextPage =
+                i * 64 + __builtin_ctzll(word);
+
+            if (nextPage >= directory.size()) {
+                return -1;
+            }
+
+            int32_t id = directory[nextPage];
+
+            if (id < 0) {
+                continue;
+            }
+
+            ++work;
+
+            const Page& p = *pages[id];
+
+            for (uint32_t j = 0; j < 4; ++j) {
+
+                ++work;
+
+                if (p.bits[j]) {
+
+                    return
+                        (int64_t)nextPage * 256 +
+                        j * 64 +
+                        __builtin_ctzll(p.bits[j]);
+                }
+            }
+        }
+
+        return -1;
+    }
+
+    size_t bytes() const {
+
+        size_t n = 0;
+
+        n += directory.capacity() * sizeof(int32_t);
+
+        n += summary.capacity() * sizeof(uint64_t);
+
+        n += pages.capacity() * sizeof(unique_ptr<Page>);
+
+        n += freePages.capacity() * sizeof(int32_t);
+
+        n += activePages * sizeof(Page);
+
+        return n;
+    }
+};
+
+// ============================================================================
+// 8. AURA INDEX
+//
+// Sparse page -> Dense bitmap conversion
+// Promotion threshold: 64 entries
+// Hot cache: LRU, 32 entries
+// Frequency promotion: 3 successful lookups
+// ============================================================================
+
+class AURAIndex {
+
+    struct Page {
+
+        bool dense = false;
+
+        vector<uint8_t> sparse;
+
+        array<uint64_t, 4> bits{};
+
+        size_t count = 0;
+
+        bool contains(
+            uint8_t offset,
+            uint64_t& work
+        ) const {
+
+            ++work;
+
+            if (dense) {
+
+                return
+                    (bits[offset >> 6] >>
+                     (offset & 63)) & 1ULL;
+            }
+
+            return binary_search(
+                sparse.begin(),
+                sparse.end(),
+                offset
+            );
+        }
+
+        bool insert(uint8_t offset) {
+
+            if (dense) {
+
+                uint64_t mask =
+                    1ULL << (offset & 63);
+
+                uint64_t& word =
+                    bits[offset >> 6];
+
+                if (!(word & mask)) {
+
+                    word |= mask;
+
+                    ++count;
+
+                    return true;
+                }
+
+                return false;
+            }
+
+            auto it = lower_bound(
+                sparse.begin(),
+                sparse.end(),
+                offset
+            );
+
+            if (it != sparse.end() && *it == offset) {
+                return false;
+            }
+
+            sparse.insert(it, offset);
+
+            ++count;
+
+            if (count >= 64) {
+
+                for (uint8_t x : sparse) {
+
+                    bits[x >> 6] |=
+                        1ULL << (x & 63);
+                }
+
+                vector<uint8_t>().swap(sparse);
+
+                dense = true;
+            }
+
+            return true;
+        }
+
+        bool remove(uint8_t offset) {
+
+            if (dense) {
+
+                uint64_t mask =
+                    1ULL << (offset & 63);
+
+                uint64_t& word =
+                    bits[offset >> 6];
+
+                if (!(word & mask)) {
+                    return false;
+                }
+
+                word &= ~mask;
+
+                --count;
+
+                return true;
+            }
+
+            auto it = lower_bound(
+                sparse.begin(),
+                sparse.end(),
+                offset
+            );
+
+            if (it == sparse.end() || *it != offset) {
+                return false;
+            }
+
+            sparse.erase(it);
+
+            --count;
+
+            return true;
+        }
+
+        size_t bytes() const {
+            // When dense == true, `bits` is already counted in sizeof(Page).
+            return dense
+                ? 0
+                : sparse.capacity() * sizeof(uint8_t);
+        }
+    };
+
+    struct Hot {
+        uint32_t key = 0;
+        uint64_t stamp = 0;
+        bool valid = false;
+    };
+
+    unordered_map<uint32_t, Page> pages;
+
+    unordered_map<uint32_t, uint8_t> frequency;
+
+    array<Hot, HOT_SIZE> hot{};
+
+    uint64_t tick = 0;
+
+    void promote(uint32_t key) {
+
+        // Update an existing cache entry.
+
+        for (auto& h : hot) {
+
+            if (h.valid && h.key == key) {
+
+                h.stamp = ++tick;
+
+                return;
+            }
+        }
+
+        // Find an invalid entry first.
+
+        for (auto& h : hot) {
+
+            if (!h.valid) {
+
+                h = {key, ++tick, true};
+
+                return;
+            }
+        }
+
+        // Otherwise replace the least recently used key.
+
+        auto it = min_element(
+            hot.begin(),
+            hot.end(),
+            [](const Hot& a, const Hot& b) {
+                return a.stamp < b.stamp;
+            }
+        );
+
+        *it = {key, ++tick, true};
+    }
+
+public:
+
+    explicit AURAIndex(
+        const vector<uint32_t>& keys
+    ) {
+
+        for (uint32_t x : keys) {
+
+            pages[x >> 8].insert(
+                (uint8_t)(x & 255)
+            );
+        }
+    }
+
+    bool insert(uint32_t key) {
+
+        return pages[key >> 8].insert(
+            (uint8_t)(key & 255)
+        );
+    }
+
+    bool remove(uint32_t key) {
+
+        auto it = pages.find(key >> 8);
+
+        if (it == pages.end()) {
+            return false;
+        }
+
+        bool result = it->second.remove(
+            (uint8_t)(key & 255)
+        );
+
+        if (result) {
+
+            for (auto& h : hot) {
+
+                if (h.valid && h.key == key) {
+                    h.valid = false;
+                }
+            }
+        }
+
+        return result;
+    }
+
+    bool contains(
+        uint32_t key,
+        uint64_t& work
+    ) {
+
+        // LRU cache lookup.
+
+        for (auto& h : hot) {
+
+            ++work;
+
+            if (h.valid && h.key == key) {
+
+                h.stamp = ++tick;
+
+                return true;
+            }
+        }
+
+        // Page lookup.
+
+        ++work;
+
+        auto it = pages.find(key >> 8);
+
+        if (it == pages.end()) {
+            return false;
+        }
+
+        bool found = it->second.contains(
+            (uint8_t)(key & 255),
+            work
+        );
+
+        if (found) {
+
+            uint8_t& f = frequency[key];
+
+            if (f < 3) {
+                ++f;
+            }
+
+            if (f >= 3) {
+                promote(key);
+            }
+        }
+
+        return found;
+    }
+
+    size_t bytes() const {
+
+        size_t n = 0;
+
+        n +=
+            pages.size() *
+            sizeof(pair<const uint32_t, Page>);
+
+        n += pages.bucket_count() * sizeof(void*);
+
+        for (const auto& p : pages) {
+            n += p.second.bytes();
+        }
+
+        n +=
+            frequency.size() *
+            sizeof(pair<const uint32_t, uint8_t>);
+
+        n += frequency.bucket_count() * sizeof(void*);
+
+        n += HOT_SIZE * sizeof(Hot);
+
+        return n;
+    }
+};
+
+// ============================================================================
+// 9. KILAT v2 (Key-Indexed Line-packed Adaptive Table)
+//
+// Layer 1 (Exact): Single-array Fibonacci-hashed table + Backward-Shift
+//                  deletion (ZERO states[], ZERO tombstones, ZERO branchy
+//                  software hot cache).
+// Layer 2 (Order): Radix-Prefix Offset-Guided Sorted Array (4096 buckets,
+//                  constant +16 KiB overhead regardless of maxKey,
+//                  guarded O(log N) fallback for extreme skew).
+// Total memory at N=16,384: ~208 KiB (independent of maxKey/STRIDE).
+// ============================================================================
+
+class KILATv2Index {
+
+    static constexpr uint32_t EMPTY = numeric_limits<uint32_t>::max();
+    static constexpr size_t HINT_BITS = 12;
+    static constexpr size_t HINT_SIZE = 1ULL << HINT_BITS; // 4096 buckets
+    static constexpr uint32_t LINEAR_THRESHOLD = 16;
+
+    // Layer 1: Single-array tombstone-free hash table
+    vector<uint32_t> table;
+    size_t mask = 0;
+    size_t count = 0;
+    int shiftBits = 0;
+    bool hasMaxKey = false;
+
+    // Layer 2: Lazy Radix-Prefix Sorted Index
+    mutable vector<uint32_t> sorted;
+    mutable array<uint32_t, HINT_SIZE + 1> off{};
+    mutable uint32_t base = 0;
+    mutable uint8_t hintShift = 0;
+    mutable bool orderedDirty = true;
+
+    static inline size_t homeSlot(uint32_t x, int sBits) {
+        return static_cast<uint32_t>(x * 0x9e3779b1U) >> sBits;
+    }
+
+    void rawInsert(uint32_t x) {
+        size_t p = homeSlot(x, shiftBits);
+        while (table[p] != EMPTY) p = (p + 1) & mask;
+        table[p] = x;
+    }
+
+    void grow() {
+        vector<uint32_t> old = move(table);
+        size_t newCap = old.size() * 2;
+        table.assign(newCap, EMPTY);
+        mask = newCap - 1;
+        shiftBits = 32 - __builtin_ctzll(newCap);
+        for (uint32_t x : old) {
+            if (x != EMPTY) rawInsert(x);
+        }
+    }
+
+    void rebuildOrdered() const {
+        sorted.clear();
+        sorted.reserve(count);
+        for (uint32_t x : table) {
+            if (x != EMPTY) sorted.push_back(x);
+        }
+        if (hasMaxKey) sorted.push_back(EMPTY);
+        sort(sorted.begin(), sorted.end());
+
+        off.fill(0);
+        if (!sorted.empty()) {
+            base = sorted.front();
+            uint32_t span = sorted.back() - base;
+            hintShift = 0;
+            while (hintShift < 31 && (span >> hintShift) >= HINT_SIZE) {
+                ++hintShift;
+            }
+            size_t pos = 0;
+            for (size_t b = 0; b < HINT_SIZE; ++b) {
+                off[b] = static_cast<uint32_t>(pos);
+                while (pos < sorted.size() && ((sorted[pos] - base) >> hintShift) == b) {
+                    ++pos;
+                }
+            }
+            off[HINT_SIZE] = static_cast<uint32_t>(sorted.size());
+        }
+        orderedDirty = false;
+    }
+
+public:
+
+    explicit KILATv2Index(size_t reserveKeys = 16) {
+        size_t cap = 16;
+        while (cap < reserveKeys * 2) cap <<= 1;
+        table.assign(cap, EMPTY);
+        mask = cap - 1;
+        shiftBits = 32 - __builtin_ctzll(cap);
+    }
+
+    explicit KILATv2Index(const vector<uint32_t>& keys)
+        : KILATv2Index(keys.size()) {
+        for (uint32_t x : keys) insert(x);
+        rebuildOrdered();
+    }
+
+    bool insert(uint32_t x) {
+        if (x == EMPTY) {
+            if (hasMaxKey) return false;
+            hasMaxKey = true;
+            ++count;
+            orderedDirty = true;
+            return true;
+        }
+        if ((count + 1) * 2 > table.size()) grow();
+        size_t p = homeSlot(x, shiftBits);
+        while (true) {
+            uint32_t cur = table[p];
+            if (cur == x) return false;
+            if (cur == EMPTY) {
+                table[p] = x;
+                ++count;
+                orderedDirty = true;
+                return true;
+            }
+            p = (p + 1) & mask;
+        }
+    }
+
+    bool remove(uint32_t x) {
+        if (x == EMPTY) {
+            if (!hasMaxKey) return false;
+            hasMaxKey = false;
+            --count;
+            orderedDirty = true;
+            return true;
+        }
+        size_t p = homeSlot(x, shiftBits);
+        while (true) {
+            uint32_t cur = table[p];
+            if (cur == EMPTY) return false;
+            if (cur == x) break;
+            p = (p + 1) & mask;
+        }
+        // Circular backward-shift deletion (tombstone-free)
+        size_t hole = p;
+        size_t cur = (hole + 1) & mask;
+        while (table[cur] != EMPTY) {
+            size_t home = homeSlot(table[cur], shiftBits);
+            if (((cur - home) & mask) >= ((cur - hole) & mask)) {
+                table[hole] = table[cur];
+                hole = cur;
+            }
+            cur = (cur + 1) & mask;
+        }
+        table[hole] = EMPTY;
+        --count;
+        orderedDirty = true;
+        return true;
+    }
+
+    inline bool contains(uint32_t x, uint64_t& work) const {
+        if (x == EMPTY) {
+            ++work;
+            return hasMaxKey;
+        }
+        size_t p = homeSlot(x, shiftBits);
+        while (true) {
+            ++work;
+            uint32_t cur = table[p];
+            if (cur == x) return true;
+            if (cur == EMPTY) return false;
+            p = (p + 1) & mask;
+        }
+    }
+
+    inline int64_t lowerBound(uint32_t q, uint64_t& work) const {
+        if (orderedDirty) rebuildOrdered();
+        if (sorted.empty()) { ++work; return -1; }
+        if (q <= base) { ++work; return static_cast<int64_t>(base); }
+
+        uint32_t b = (q - base) >> hintShift;
+        if (b >= HINT_SIZE) { ++work; return -1; }
+
+        uint32_t lo = off[b];
+        uint32_t hi = off[b + 1];
+        if (lo == hi) {
+            ++work;
+            return (lo < sorted.size()) ? static_cast<int64_t>(sorted[lo]) : -1;
+        }
+        if (hi - lo <= LINEAR_THRESHOLD) {
+            for (uint32_t i = lo; i < hi; ++i) {
+                ++work;
+                if (sorted[i] >= q) return static_cast<int64_t>(sorted[i]);
+            }
+            return (hi < sorted.size()) ? static_cast<int64_t>(sorted[hi]) : -1;
+        }
+        // Extreme-skew fallback: guaranteed O(log N) with exact comparison count
+        uint32_t left = lo;
+        uint32_t right = hi;
+        while (left < right) {
+            uint32_t mid = left + (right - left) / 2;
+            ++work;
+            if (sorted[mid] < q) {
+                left = mid + 1;
+            }
+            else {
+                right = mid;
+            }
+        }
+        return (left < sorted.size()) ? static_cast<int64_t>(sorted[left]) : -1;
+    }
+
+    size_t bytes() const {
+        return table.capacity() * sizeof(uint32_t)
+             + sorted.capacity() * sizeof(uint32_t)
+             + sizeof(off);
+    }
+};
+
+// ============================================================================
+// RSS MEMORY - LINUX
+// Measures resident memory delta while the built object is still alive.
+// ============================================================================
+
+size_t getRSS() {
+
+    ifstream f("/proc/self/statm");
+
+    size_t total = 0;
+    size_t resident = 0;
+
+    f >> total >> resident;
+
+    return resident * (size_t)sysconf(_SC_PAGESIZE);
 }
 
-void demo_weaknesses_and_trie() {
-    auto keys = generate_even_keys(3072, 20261207);
-    auto queries = generate_queries(keys, 2048, 0.75, 901);
+template<class Builder>
+long long measureRSS(Builder builder) {
 
-    HashTable normal_ht(8192, false); // 37.5% load
-    HashTable const_ht(8192, true);   // Adversarial constant hash
-    for (int k : keys) {
-        normal_ht.insert(k);
-        const_ht.insert(k);
+    int fd[2];
+
+    if (pipe(fd) != 0) {
+        return -1;
     }
 
-    uint64_t p_norm = 0, p_const = 0;
-    for (int q : queries) {
-        normal_ht.search(q, p_norm);
-        const_ht.search(q, p_const);
+    pid_t pid = fork();
+
+    if (pid < 0) {
+
+        close(fd[0]);
+        close(fd[1]);
+
+        return -1;
     }
 
-    cout << "\n=== DEMO 3A: HASH COLLISION STRESS (n=3,072 | Load=37.5%) ===\n";
-    cout << "Normal Hash Probes   : " << p_norm << " | Index Bytes: " << normal_ht.memory_bytes() << "\n";
-    cout << "Constant Hash Probes : " << p_const << " | Index Bytes: " << const_ht.memory_bytes() << "\n";
+    if (pid == 0) {
 
-    // Trie Alphanumeric SKU Test
-    Trie trie;
-    mt19937 rng(20261207);
-    const string prefixes[] = {"A0", "B0", "C0"};
-    for (int i = 0; i < 16384; ++i) {
-        string sku = prefixes[i % 3] + to_string(100000 + (rng() % 900000));
-        trie.insert(sku);
+        close(fd[0]);
+
+        size_t before = getRSS();
+
+        // Keep the built structure alive until after getRSS() is sampled.
+        auto obj = builder();
+
+        size_t after = getRSS();
+
+        g_sink += (uint64_t)(uintptr_t)&obj;
+
+        long long delta =
+            (long long)after -
+            (long long)before;
+
+        (void)!write(fd[1], &delta, sizeof(delta));
+
+        close(fd[1]);
+
+        _exit(0);
     }
-    size_t matched = trie.count_prefix("A0");
-    cout << "\n=== DEMO 3B: TRIE ALPHANUMERIC SKU PREFIX ===\n";
-    cout << "Prefix 'A0' Matches  : " << matched << " items\n";
-    cout << "Trie Dense Allocation: " << trie.memory_bytes() << " bytes\n";
+
+    close(fd[1]);
+
+    long long result = -1;
+
+    (void)!read(fd[0], &result, sizeof(result));
+
+    close(fd[0]);
+
+    int status = 0;
+
+    waitpid(pid, &status, 0);
+
+    return result;
 }
+
+// ============================================================================
+// RESULT PRINTING
+// ============================================================================
+
+void printRow(
+    const string& name,
+    const Result& r,
+    double timeUs
+) {
+
+    cout << left
+         << setw(18) << name
+         << right
+         << setw(14) << r.work
+         << setw(14) << fixed << setprecision(2)
+         << timeUs / 1000.0
+         << setw(14) << r.hits
+         << setw(14) << (QUERY_COUNT - r.hits)
+         << "\n";
+}
+
+// ============================================================================
+// MAIN
+// ============================================================================
 
 int main() {
-    int choice = -1;
-    while (choice != 0) {
-        cout << "\n=============================================\n";
-        cout << " WAREHOUSE INVENTORY DSA BENCHMARK (C++17)\n";
-        cout << "=============================================\n";
-        cout << "1. Demo 1: Exact-Match Search (Slide 14)\n";
-        cout << "2. Demo 2: Dynamic & BST Stress Test (Slide 15)\n";
-        cout << "3. Demo 3: Hash Collision & Trie Prefix (Slide 16)\n";
-        cout << "4. Run All Demos\n";
-        cout << "0. Exit\n";
-        cout << "Select option: ";
-        if (!(cin >> choice)) break;
 
-        if (choice == 1) demo_exact_match();
-        else if (choice == 2) demo_dynamic_and_bst_stress();
-        else if (choice == 3) demo_weaknesses_and_trie();
-        else if (choice == 4) {
-            demo_exact_match();
-            demo_dynamic_and_bst_stress();
-            demo_weaknesses_and_trie();
+    ios::sync_with_stdio(false);
+
+    cin.tie(nullptr);
+
+    Workload wl = makeWorkload();
+
+    cout << "\n";
+    cout << "============================================================\n";
+    cout << "       WAREHOUSE INVENTORY INDEX BENCHMARK C++17\n";
+    cout << "============================================================\n";
+
+    cout << "Dataset       : " << N << " IDs\n";
+    cout << "Query count   : " << QUERY_COUNT << "\n";
+    cout << "Distribution  : Zipf\n";
+    cout << "Zipf theta    : " << ZIPF_THETA << "\n";
+    cout << "Hit rate      : " << HIT_RATE * 100 << "%\n";
+    cout << "Miss rate     : " << (1.0 - HIT_RATE) * 100 << "%\n";
+    cout << "ID stride     : " << STRIDE << "\n";
+
+    cout << "\nAll algorithms receive the same query sequence.\n";
+
+    // ========================================================================
+    // MEASURE RSS EARLY (before other indexes and dynamicTest warm the heap)
+    // ========================================================================
+
+    long long rssLinear = measureRSS([&]() {
+        return make_unique<vector<uint32_t>>(wl.keys);
+    });
+
+    long long rssBinary = measureRSS([&]() {
+        return make_unique<vector<uint32_t>>(wl.sorted);
+    });
+
+    long long rssHash = measureRSS([&]() {
+        return make_unique<HashIndex>(wl.keys);
+    });
+
+    long long rssDAT = measureRSS([&]() {
+        auto d = make_unique<DirectAddress>(wl.maxKey);
+        for (uint32_t k : wl.keys) {
+            d->insert(k);
+        }
+        return d;
+    });
+
+    long long rssAVL = measureRSS([&]() {
+        auto a = make_unique<AVLTree>();
+        for (uint32_t k : wl.keys) {
+            a->insert(k);
+        }
+        return a;
+    });
+
+    long long rssCHORD = measureRSS([&]() {
+        auto c = make_unique<CHORDIndex>();
+        for (uint32_t k : wl.keys) {
+            c->insert(k);
+        }
+        return c;
+    });
+
+    long long rssPBI = measureRSS([&]() {
+        auto p = make_unique<PBIIndex>(wl.maxKey);
+        for (uint32_t k : wl.keys) {
+            p->insert(k);
+        }
+        return p;
+    });
+
+    long long rssAURA = measureRSS([&]() {
+        return make_unique<AURAIndex>(wl.keys);
+    });
+
+    long long rssKILAT = measureRSS([&]() {
+        return make_unique<KILATv2Index>(wl.keys);
+    });
+
+    // ========================================================================
+    // BUILD INDEXES
+    // ========================================================================
+
+    HashIndex hash(wl.keys);
+
+    DirectAddress dat(wl.maxKey);
+
+    AVLTree avl;
+
+    CHORDIndex chord;
+
+    PBIIndex pbi(wl.maxKey);
+
+    AURAIndex aura(wl.keys);
+
+    KILATv2Index kilat(wl.keys);
+
+    for (uint32_t x : wl.keys) {
+
+        dat.insert(x);
+
+        avl.insert(x);
+
+        chord.insert(x);
+
+        pbi.insert(x);
+    }
+
+    // ========================================================================
+    // CORRECTNESS + WORK UNITS
+    // ========================================================================
+
+    Result linearResult =
+        runLinear(wl.keys, wl.queries);
+
+    Result binaryResult =
+        runBinary(wl.sorted, wl.queries);
+
+    Result hashResult;
+    Result datResult;
+    Result avlResult;
+    Result chordResult;
+    Result pbiResult;
+    Result auraResult;
+    Result kilatResult;
+
+    for (uint32_t q : wl.queries) {
+
+        uint64_t work = 0;
+
+        hashResult.hits += hash.contains(q, work);
+        hashResult.work += work;
+
+        work = 0;
+
+        datResult.hits += dat.contains(q, work);
+        datResult.work += work;
+
+        work = 0;
+
+        avlResult.hits += avl.contains(q, work);
+        avlResult.work += work;
+
+        work = 0;
+
+        chordResult.hits += chord.contains(q, work);
+        chordResult.work += work;
+
+        work = 0;
+
+        pbiResult.hits += pbi.contains(q, work);
+        pbiResult.work += work;
+
+        work = 0;
+
+        auraResult.hits += aura.contains(q, work);
+        auraResult.work += work;
+
+        work = 0;
+
+        kilatResult.hits += kilat.contains(q, work);
+        kilatResult.work += work;
+    }
+
+    // Verify all algorithms.
+
+    bool correct =
+        linearResult.hits == wl.expectedHits &&
+        binaryResult.hits == wl.expectedHits &&
+        hashResult.hits == wl.expectedHits &&
+        datResult.hits == wl.expectedHits &&
+        avlResult.hits == wl.expectedHits &&
+        chordResult.hits == wl.expectedHits &&
+        pbiResult.hits == wl.expectedHits &&
+        auraResult.hits == wl.expectedHits &&
+        kilatResult.hits == wl.expectedHits;
+
+    if (!correct) {
+
+        cerr << "\nCORRECTNESS ERROR!\n";
+
+        return 1;
+    }
+
+    // ========================================================================
+    // TIMING
+    //
+    // Fresh index instances are used for mutable caches.
+    // Build time is excluded from lookup timing.
+    // ========================================================================
+
+    HashIndex hashTimed(wl.keys);
+
+    DirectAddress datTimed(wl.maxKey);
+
+    AVLTree avlTimed;
+
+    CHORDIndex chordTimed;
+
+    PBIIndex pbiTimed(wl.maxKey);
+
+    AURAIndex auraTimed(wl.keys);
+
+    KILATv2Index kilatTimed(wl.keys);
+
+    for (uint32_t x : wl.keys) {
+
+        datTimed.insert(x);
+
+        avlTimed.insert(x);
+
+        chordTimed.insert(x);
+
+        pbiTimed.insert(x);
+    }
+
+    double tLinear = medianTime([&]() {
+
+        return runLinear(
+            wl.keys,
+            wl.queries
+        ).hits;
+    });
+
+    double tBinary = medianTime([&]() {
+
+        return runBinary(
+            wl.sorted,
+            wl.queries
+        ).hits;
+    });
+
+    double tHash = medianTime([&]() {
+
+        uint64_t work = 0;
+        uint64_t hits = 0;
+
+        for (uint32_t q : wl.queries) {
+            hits += hashTimed.contains(q, work);
+        }
+
+        return hits;
+    });
+
+    double tDAT = medianTime([&]() {
+
+        uint64_t work = 0;
+        uint64_t hits = 0;
+
+        for (uint32_t q : wl.queries) {
+            hits += datTimed.contains(q, work);
+        }
+
+        return hits;
+    });
+
+    double tAVL = medianTime([&]() {
+
+        uint64_t work = 0;
+        uint64_t hits = 0;
+
+        for (uint32_t q : wl.queries) {
+            hits += avlTimed.contains(q, work);
+        }
+
+        return hits;
+    });
+
+    double tCHORD = medianTime([&]() {
+
+        uint64_t work = 0;
+        uint64_t hits = 0;
+
+        for (uint32_t q : wl.queries) {
+            hits += chordTimed.contains(q, work);
+        }
+
+        return hits;
+    });
+
+    double tPBI = medianTime([&]() {
+
+        uint64_t work = 0;
+        uint64_t hits = 0;
+
+        for (uint32_t q : wl.queries) {
+            hits += pbiTimed.contains(q, work);
+        }
+
+        return hits;
+    });
+
+    double tAURA = medianTime([&]() {
+
+        uint64_t work = 0;
+        uint64_t hits = 0;
+
+        for (uint32_t q : wl.queries) {
+            hits += auraTimed.contains(q, work);
+        }
+
+        return hits;
+    });
+
+    double tKILAT = medianTime([&]() {
+
+        uint64_t work = 0;
+        uint64_t hits = 0;
+
+        for (uint32_t q : wl.queries) {
+            hits += kilatTimed.contains(q, work);
+        }
+
+        return hits;
+    });
+
+    // ========================================================================
+    // 1. EXACT LOOKUP PERFORMANCE
+    // ========================================================================
+
+    cout << "\n";
+    cout << "============================================================\n";
+    cout << "1. EXACT LOOKUP PERFORMANCE\n";
+    cout << "============================================================\n";
+
+    cout << left
+         << setw(18) << "Algorithm"
+         << right
+         << setw(14) << "Work Units"
+         << setw(14) << "Time(ms)"
+         << setw(14) << "Hits"
+         << setw(14) << "Misses"
+         << "\n";
+
+    cout << string(74, '-') << "\n";
+
+    printRow("Linear", linearResult, tLinear);
+
+    printRow("Binary", binaryResult, tBinary);
+
+    printRow("Hash", hashResult, tHash);
+
+    printRow("Direct Address", datResult, tDAT);
+
+    printRow("AVL", avlResult, tAVL);
+
+    printRow("CHORD-Cache", chordResult, tCHORD);
+
+    printRow("PBI", pbiResult, tPBI);
+
+    printRow("AURA", auraResult, tAURA);
+
+    printRow("KILAT v2", kilatResult, tKILAT);
+
+    // ========================================================================
+    // 2. ORDERED LOOKUP
+    // lowerBound: smallest key >= query
+    // ========================================================================
+
+    cout << "\n";
+    cout << "============================================================\n";
+    cout << "2. ORDERED LOOKUP - LOWER BOUND\n";
+    cout << "============================================================\n";
+
+    uint64_t workAVL = 0;
+    uint64_t workCHORD = 0;
+    uint64_t workPBI = 0;
+    uint64_t workKILAT = 0;
+    uint64_t workBinary = 0;
+
+    for (uint32_t q : wl.queries) {
+
+        int64_t expected = -1;
+
+        size_t left = 0;
+        size_t right = wl.sorted.size();
+
+        while (left < right) {
+            size_t mid = left + (right - left) / 2;
+            ++workBinary;
+            if (wl.sorted[mid] < q) {
+                left = mid + 1;
+            }
+            else {
+                right = mid;
+            }
+        }
+
+        if (left < wl.sorted.size()) {
+            expected = wl.sorted[left];
+        }
+
+        int64_t a = avl.lowerBound(q, workAVL);
+
+        int64_t c = chord.lowerBound(q, workCHORD);
+
+        int64_t p = pbi.lowerBound(q, workPBI);
+
+        int64_t k = kilat.lowerBound(q, workKILAT);
+
+        if (a != expected || c != expected || p != expected || k != expected) {
+
+            cerr << "Ordered lookup mismatch!\n";
+
+            return 2;
         }
     }
+
+    double tOrderedBinary = medianTime([&]() {
+
+        uint64_t sum = 0;
+
+        for (uint32_t q : wl.queries) {
+
+            auto it = lower_bound(
+                wl.sorted.begin(),
+                wl.sorted.end(),
+                q
+            );
+
+            if (it != wl.sorted.end()) {
+                sum += *it;
+            }
+        }
+
+        return sum;
+    });
+
+    double tOrderedAVL = medianTime([&]() {
+
+        uint64_t sum = 0;
+        uint64_t work = 0;
+
+        for (uint32_t q : wl.queries) {
+
+            int64_t x = avl.lowerBound(q, work);
+
+            if (x >= 0) {
+                sum += x;
+            }
+        }
+
+        return sum;
+    });
+
+    double tOrderedCHORD = medianTime([&]() {
+
+        uint64_t sum = 0;
+        uint64_t work = 0;
+
+        for (uint32_t q : wl.queries) {
+
+            int64_t x = chord.lowerBound(q, work);
+
+            if (x >= 0) {
+                sum += x;
+            }
+        }
+
+        return sum;
+    });
+
+    double tOrderedPBI = medianTime([&]() {
+
+        uint64_t sum = 0;
+        uint64_t work = 0;
+
+        for (uint32_t q : wl.queries) {
+
+            int64_t x = pbi.lowerBound(q, work);
+
+            if (x >= 0) {
+                sum += x;
+            }
+        }
+
+        return sum;
+    });
+
+    double tOrderedKILAT = medianTime([&]() {
+
+        uint64_t sum = 0;
+        uint64_t work = 0;
+
+        for (uint32_t q : wl.queries) {
+
+            int64_t x = kilat.lowerBound(q, work);
+
+            if (x >= 0) {
+                sum += x;
+            }
+        }
+
+        return sum;
+    });
+
+    cout << left
+         << setw(18) << "Algorithm"
+         << setw(16) << "Work Units"
+         << setw(16) << "Median (ms)"
+         << "\n";
+
+    cout << string(50, '-') << "\n";
+
+    cout << left << setw(18) << "Binary Array"
+         << setw(16) << workBinary
+         << fixed << setprecision(3)
+         << tOrderedBinary / 1000.0 << "\n";
+
+    cout << left << setw(18) << "AVL"
+         << setw(16) << workAVL
+         << tOrderedAVL / 1000.0 << "\n";
+
+    cout << left << setw(18) << "CHORD"
+         << setw(16) << workCHORD
+         << tOrderedCHORD / 1000.0 << "\n";
+
+    cout << left << setw(18) << "PBI"
+         << setw(16) << workPBI
+         << tOrderedPBI / 1000.0 << "\n";
+
+    cout << left << setw(18) << "KILAT v2"
+         << setw(16) << workKILAT
+         << tOrderedKILAT / 1000.0 << "\n";
+
+    // ========================================================================
+    // 3. DYNAMIC REPLACEMENT
+    // 1024 DELETE + INSERT PAIRS
+    // ========================================================================
+
+    cout << "\n";
+    cout << "============================================================\n";
+    cout << "3. DYNAMIC REPLACEMENT\n";
+    cout << "============================================================\n";
+
+    const uint32_t REPLACE_COUNT = 1024;
+
+    auto dynamicTest = [&](int algorithm) -> double {
+
+        if (algorithm == 0) {
+            vector<uint32_t> arrayData = wl.sorted;
+            auto start = Clock::now();
+            for (uint32_t i = 0; i < REPLACE_COUNT; ++i) {
+                uint32_t oldKey = wl.keys[i];
+                uint32_t newKey = wl.maxKey + 1024 + i * STRIDE;
+                auto it = lower_bound(arrayData.begin(), arrayData.end(), oldKey);
+                if (it != arrayData.end() && *it == oldKey) arrayData.erase(it);
+                auto pos = lower_bound(arrayData.begin(), arrayData.end(), newKey);
+                arrayData.insert(pos, newKey);
+            }
+            auto finish = Clock::now();
+            g_sink += arrayData.front();
+            return chrono::duration<double, micro>(finish - start).count();
+        }
+
+        if (algorithm == 1) {
+            HashIndex h(wl.keys);
+            auto start = Clock::now();
+            for (uint32_t i = 0; i < REPLACE_COUNT; ++i) {
+                h.remove(wl.keys[i]);
+                h.insert(wl.maxKey + 1024 + i * STRIDE);
+            }
+            auto finish = Clock::now();
+            g_sink += h.bytes();
+            return chrono::duration<double, micro>(finish - start).count();
+        }
+
+        if (algorithm == 2) {
+            DirectAddress d(wl.maxKey + 3000000);
+            for (uint32_t x : wl.keys) d.insert(x);
+            auto start = Clock::now();
+            for (uint32_t i = 0; i < REPLACE_COUNT; ++i) {
+                d.remove(wl.keys[i]);
+                d.insert(wl.maxKey + 1024 + i * STRIDE);
+            }
+            auto finish = Clock::now();
+            g_sink += d.bytes();
+            return chrono::duration<double, micro>(finish - start).count();
+        }
+
+        if (algorithm == 3) {
+            AVLTree a;
+            for (uint32_t x : wl.keys) a.insert(x);
+            auto start = Clock::now();
+            for (uint32_t i = 0; i < REPLACE_COUNT; ++i) {
+                a.remove(wl.keys[i]);
+                a.insert(wl.maxKey + 1024 + i * STRIDE);
+            }
+            auto finish = Clock::now();
+            g_sink += a.bytes();
+            return chrono::duration<double, micro>(finish - start).count();
+        }
+
+        if (algorithm == 4) {
+            CHORDIndex c;
+            for (uint32_t x : wl.keys) c.insert(x);
+            auto start = Clock::now();
+            for (uint32_t i = 0; i < REPLACE_COUNT; ++i) {
+                c.replace(wl.keys[i], wl.maxKey + 1024 + i * STRIDE);
+            }
+            auto finish = Clock::now();
+            g_sink += c.bytes();
+            return chrono::duration<double, micro>(finish - start).count();
+        }
+
+        if (algorithm == 5) {
+            PBIIndex p(wl.maxKey + 3000000);
+            for (uint32_t x : wl.keys) p.insert(x);
+            auto start = Clock::now();
+            for (uint32_t i = 0; i < REPLACE_COUNT; ++i) {
+                p.remove(wl.keys[i]);
+                p.insert(wl.maxKey + 1024 + i * STRIDE);
+            }
+            auto finish = Clock::now();
+            g_sink += p.bytes();
+            return chrono::duration<double, micro>(finish - start).count();
+        }
+
+        if (algorithm == 6) {
+            AURAIndex u(wl.keys);
+            auto start = Clock::now();
+            for (uint32_t i = 0; i < REPLACE_COUNT; ++i) {
+                u.remove(wl.keys[i]);
+                u.insert(wl.maxKey + 1024 + i * STRIDE);
+            }
+            auto finish = Clock::now();
+            g_sink += u.bytes();
+            return chrono::duration<double, micro>(finish - start).count();
+        }
+
+        KILATv2Index k(wl.keys);
+        auto start = Clock::now();
+        for (uint32_t i = 0; i < REPLACE_COUNT; ++i) {
+            k.remove(wl.keys[i]);
+            k.insert(wl.maxKey + 1024 + i * STRIDE);
+        }
+        auto finish = Clock::now();
+        g_sink += k.bytes();
+        return chrono::duration<double, micro>(finish - start).count();
+    };
+
+    const char* dynamicNames[] = {
+        "Sorted Array",
+        "Hash",
+        "DAT",
+        "AVL",
+        "CHORD",
+        "PBI",
+        "AURA",
+        "KILAT v2*"
+    };
+
+    cout << left
+         << setw(18) << "Algorithm"
+         << "1024 replacements (us)\n";
+
+    cout << string(48, '-') << "\n";
+
+    for (int i = 0; i < 8; ++i) {
+
+        vector<double> times;
+
+        for (int round = 0; round < 7; ++round) {
+
+            times.push_back(dynamicTest(i));
+        }
+
+        sort(times.begin(), times.end());
+
+        cout << left
+             << setw(18) << dynamicNames[i]
+             << fixed << setprecision(2)
+             << times[3] << "\n";
+    }
+
+    cout << "\n*NOTE: KILAT v2 updates Layer 1 in O(1) and marks Layer 2\n";
+    cout << " (sorted/radix hint) dirty for lazy rebuild on next lowerBound().\n";
+
+    // ========================================================================
+    // 4. MEMORY ESTIMATION
+    // ========================================================================
+
+    cout << "\n";
+    cout << "============================================================\n";
+    cout << "4. STRUCTURE MEMORY ESTIMATION\n";
+    cout << "============================================================\n";
+
+    cout << left
+         << setw(18) << "Algorithm"
+         << right
+         << setw(18) << "Bytes"
+         << setw(14) << "KiB"
+         << "\n";
+
+    cout << string(50, '-') << "\n";
+
+    auto memoryRow = [&](string name, size_t bytes) {
+
+        cout << left
+             << setw(18) << name
+             << right
+             << setw(18) << bytes
+             << setw(14) << fixed << setprecision(2)
+             << bytes / 1024.0
+             << "\n";
+    };
+
+    memoryRow(
+        "Linear Array",
+        wl.keys.capacity() * sizeof(uint32_t)
+    );
+
+    memoryRow(
+        "Binary Array",
+        wl.sorted.capacity() * sizeof(uint32_t)
+    );
+
+    memoryRow("Hash", hash.bytes());
+
+    memoryRow("DAT", dat.bytes());
+
+    memoryRow("AVL", avl.bytes());
+
+    memoryRow("CHORD", chord.bytes());
+
+    memoryRow("PBI", pbi.bytes());
+
+    memoryRow("AURA", aura.bytes());
+
+    memoryRow("KILAT v2", kilat.bytes());
+
+    cout << "\n";
+    cout << "NOTE: These are structure allocation estimates.\n";
+    cout << "Allocator metadata and some container overhead may be excluded.\n";
+
+    // ========================================================================
+    // 5. ACTUAL RSS MEMORY
+    // ========================================================================
+
+    cout << "\n";
+    cout << "============================================================\n";
+    cout << "5. ACTUAL PROCESS RSS MEMORY\n";
+    cout << "============================================================\n";
+
+    cout << "RSS delta measured in isolated child processes.\n";
+    cout << "Linux /proc/self/statm is required.\n\n";
+
+    auto rssRow = [&](string name, long long bytes) {
+
+        cout << left << setw(18) << name;
+
+        if (bytes < 0) {
+            cout << "Unavailable\n";
+        }
+        else {
+            cout << fixed << setprecision(2)
+                 << bytes / 1024.0
+                 << " KiB\n";
+        }
+    };
+
+    rssRow("Linear", rssLinear);
+    rssRow("Binary", rssBinary);
+    rssRow("Hash", rssHash);
+    rssRow("DAT", rssDAT);
+    rssRow("AVL", rssAVL);
+    rssRow("CHORD", rssCHORD);
+    rssRow("PBI", rssPBI);
+    rssRow("AURA", rssAURA);
+    rssRow("KILAT v2", rssKILAT);
+
+    // ========================================================================
+    // 6. FINAL VALIDATION
+    // ========================================================================
+
+    cout << "\n";
+    cout << "============================================================\n";
+    cout << "6. FINAL CORRECTNESS VALIDATION\n";
+    cout << "============================================================\n";
+
+    cout << "Expected hits : "
+         << wl.expectedHits << "\n";
+
+    cout << "Linear hits   : "
+         << linearResult.hits << "\n";
+
+    cout << "Binary hits   : "
+         << binaryResult.hits << "\n";
+
+    cout << "Hash hits     : "
+         << hashResult.hits << "\n";
+
+    cout << "DAT hits      : "
+         << datResult.hits << "\n";
+
+    cout << "AVL hits      : "
+         << avlResult.hits << "\n";
+
+    cout << "CHORD hits    : "
+         << chordResult.hits << "\n";
+
+    cout << "PBI hits      : "
+         << pbiResult.hits << "\n";
+
+    cout << "AURA hits     : "
+         << auraResult.hits << "\n";
+
+    cout << "KILAT v2 hits : "
+         << kilatResult.hits << "\n";
+
+    cout << "\n";
+
+    if (correct) {
+        cout << "CORRECTNESS: PASS\n";
+    }
+    else {
+        cout << "CORRECTNESS: FAIL\n";
+    }
+
+    cout << "\n";
+    cout << "============================================================\n";
+    cout << "BENCHMARK FINISHED\n";
+    cout << "Sink: " << g_sink << "\n";
+    cout << "============================================================\n";
+
     return 0;
 }
